@@ -29,7 +29,7 @@ begin
               Key_Rdy => Key_Rdy, PS2_Clk => PS2A_Clk, PS2_Data => PS2A_Data);
 
   GAME : entity work.Snake_Game
-    port map (clk => Clk, key_rdy => Key_Rdy, key_code => Key_Code, key_e0 => E0, key_f0 => F0,
+    port map (clk => Clk, key_rdy => Key_Rdy, key_code => Key_Code, key_f0 => F0,
               Goto00 => Goto00, ASCII_WE => ASCII_WE, ASCII => ASCII,
               score_o => LED, state_o => open,
               head_r_o => open, head_c_o => open, apple_r_o => open, apple_c_o => open);
