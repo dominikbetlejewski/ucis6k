@@ -2,20 +2,16 @@ library IEEE;
 use IEEE.STD_LOGIC_1164.ALL;
 use IEEE.NUMERIC_STD.ALL;
 
--- Snake: logika gry + wypisywanie planszy na OLED_Txt (8 x 21 znakow)
+-- Snake: logika gry i wypisywanie planszy na OLED_Txt (8 linii x 21 znakow)
 entity Snake_Game is
   generic (
-    PERIOD_START : integer := 25000000;   -- krok weza co 250 ms
-    PERIOD_MIN   : integer := 10000000;   -- najszybciej co 100 ms
-    PERIOD_STEP  : integer := 1000000;    -- przyspieszenie po jablku
-    OVER_WAIT    : integer := 8;          -- kroki blokady po przegranej
-    REFRESH      : integer := 1000000 );  -- odswiezanie OLED co 10 ms
+    PERIOD  : integer := 25000000;     -- krok weza co 250 ms
+    REFRESH : integer := 1000000 );    -- odswiezanie OLED co 10 ms
   port (
     clk       : in  std_logic;
     key_rdy   : in  std_logic;
-    key_code  : in  std_logic_vector(7 downto 0);
-    key_e0    : in  std_logic;
     key_f0    : in  std_logic;
+    key_code  : in  std_logic_vector(7 downto 0);
     Goto00    : out std_logic;
     ASCII_WE  : out std_logic;
     ASCII     : out std_logic_vector(7 downto 0);
@@ -28,42 +24,40 @@ entity Snake_Game is
 end Snake_Game;
 
 architecture RTL of Snake_Game is
-  constant ROWS : integer := 6;
-  constant COLS : integer := 21;
+  constant ROWS   : integer := 6;      -- pole gry: 6 wierszy x 21 kolumn
+  constant COLS   : integer := 21;
+  constant MAXLEN : integer := 20;     -- maksymalna dlugosc weza
 
-  type life_t   is array (0 to ROWS*COLS-1) of unsigned(7 downto 0);
   type state_t  is (S_START, S_GAME, S_OVER);
   type dstate_t is (D_WAIT, D_GOTO, D_WRITE);
+  type rows_t   is array (0 to MAXLEN-1) of integer range 0 to ROWS-1;
+  type cols_t   is array (0 to MAXLEN-1) of integer range 0 to COLS-1;
 
   subtype line_t is string(1 to 21);
-  constant T_HEAD  : line_t := "WYNIK        REK     ";
-  constant T_START1: line_t := "        SNAKE        ";
-  constant T_START2: line_t := "    SPACJA = START   ";
-  constant T_START3: line_t := "  WASD LUB STRZALKI  ";
-  constant T_OVER  : line_t := " KONIEC! SPACJA=NOWA ";
+  constant T_HEAD  : line_t := "WYNIK:               ";
+  constant T_START : line_t := "SPACJA=START  WASD   ";
   constant T_WALL  : line_t := "=====================";
+  constant T_OVER  : line_t := " KONIEC! SPACJA=NOWA ";
 
-  -- gra
-  signal state      : state_t := S_START;
-  signal life       : life_t := (others => (others => '0'));
-  signal len        : integer range 0 to ROWS*COLS := 3;
-  signal hr, ar     : integer range 0 to ROWS-1 := 3;
-  signal hc, ac     : integer range 0 to COLS-1 := 10;
-  signal need_apple : std_logic := '0';
-  signal dir, nxt   : std_logic_vector(1 downto 0) := "11";   -- 00 gora, 01 lewo, 10 dol, 11 prawo
-  signal score, best : integer range 0 to 255 := 0;
-  signal lfsr       : std_logic_vector(15 downto 0) := x"ACE1";
-  signal kr_d       : std_logic := '0';
-  signal newkey     : std_logic;
-  signal period     : integer range 0 to PERIOD_START := PERIOD_START;
-  signal tick_cnt   : integer range 0 to PERIOD_START := 0;
-  signal tick       : std_logic := '0';
-  signal wait_cnt   : integer range 0 to OVER_WAIT := 0;
+  signal state : state_t := S_START;
+  signal sr    : rows_t := (others => 0);        -- wiersze segmentow weza (0 = glowa)
+  signal sc    : cols_t := (others => 0);        -- kolumny segmentow weza
+  signal len   : integer range 3 to MAXLEN := 3; -- dlugosc weza
+  signal dir   : integer range 0 to 3 := 3;      -- kierunek: 0 gora, 1 lewo, 2 dol, 3 prawo
+  signal moved : integer range 0 to 3 := 3;      -- kierunek ostatniego kroku
+  signal ar    : integer range 0 to ROWS-1 := 0; -- jablko
+  signal ac    : integer range 0 to COLS-1 := 0;
 
-  -- wyswietlanie
+  signal lfsr     : std_logic_vector(15 downto 0) := x"ACE1";
+  signal rnd_r    : integer range 0 to ROWS-1;
+  signal rnd_c    : integer range 0 to COLS-1;
+  signal kr_d     : std_logic := '0';
+  signal newkey   : std_logic;
+  signal tick_cnt : integer range 0 to PERIOD := 0;
+
   signal dstate  : dstate_t := D_WAIT;
   signal ref_cnt : integer range 0 to REFRESH := 0;
-  signal pos     : integer range 0 to 167 := 0;
+  signal pos     : integer range 0 to 167 := 0;  -- numer znaku na ekranie (8 x 21)
   signal ch      : std_logic_vector(7 downto 0);
 
   function to_slv (n : integer) return std_logic_vector is
@@ -76,7 +70,7 @@ architecture RTL of Snake_Game is
     return to_slv(character'pos(s(c + 1)));
   end function;
 
-  function digit (n, k : integer) return std_logic_vector is
+  function digit (n, k : integer) return std_logic_vector is   -- k-ta cyfra liczby (0 setki)
   begin
     case k is
       when 0      => return to_slv(48 + n / 100);
@@ -85,124 +79,75 @@ architecture RTL of Snake_Game is
     end case;
   end function;
 begin
-  newkey <= key_rdy and not kr_d and not key_f0;
+  newkey <= key_rdy and not kr_d and not key_f0;      -- nowe nacisniecie klawisza
+  rnd_r  <= to_integer(unsigned(lfsr(7 downto 5))) mod ROWS;
+  rnd_c  <= to_integer(unsigned(lfsr(4 downto 0))) mod COLS;
 
+  ---------------- gra ----------------
   process (clk)
-    variable d       : std_logic_vector(1 downto 0);
-    variable is_move : std_logic;
-    variable is_go   : std_logic;
-    variable nr, nc  : integer;
-    variable idx     : integer;
-    variable eat     : boolean;
-    variable cr, cc  : integer;
+    variable nr, nc : integer;
+    variable hit    : boolean;
   begin
     if rising_edge(clk) then
-      kr_d <= key_rdy;
-      lfsr <= lfsr(14 downto 0) & (lfsr(15) xor lfsr(13) xor lfsr(12) xor lfsr(10));
+      kr_d     <= key_rdy;
+      lfsr     <= lfsr(14 downto 0) & (lfsr(15) xor lfsr(13) xor lfsr(12) xor lfsr(10));
+      tick_cnt <= tick_cnt + 1;
 
-      if tick_cnt >= period - 1 then
-        tick_cnt <= 0;  tick <= '1';
-      else
-        tick_cnt <= tick_cnt + 1;  tick <= '0';
-      end if;
-
-      -- co oznacza wcisniety klawisz
-      d := "00";  is_move := '0';  is_go := '0';
-      if key_e0 = '0' then
+      -- klawisze: WASD zmienia kierunek (bez zawracania), spacja/Enter startuje gre
+      if newkey = '1' then
         case key_code is
-          when x"1D" => d := "00"; is_move := '1';
-          when x"1C" => d := "01"; is_move := '1';
-          when x"1B" => d := "10"; is_move := '1';
-          when x"23" => d := "11"; is_move := '1';
-          when x"29" | x"5A" => is_go := '1';
-          when others => null;
-        end case;
-      else
-        case key_code is
-          when x"75" => d := "00"; is_move := '1';
-          when x"6B" => d := "01"; is_move := '1';
-          when x"72" => d := "10"; is_move := '1';
-          when x"74" => d := "11"; is_move := '1';
+          when x"1D" => if moved /= 2 then dir <= 0; end if;
+          when x"1C" => if moved /= 3 then dir <= 1; end if;
+          when x"1B" => if moved /= 0 then dir <= 2; end if;
+          when x"23" => if moved /= 1 then dir <= 3; end if;
+          when x"29" | x"5A" =>
+            if state /= S_GAME then
+              state <= S_GAME;  len <= 3;  dir <= 3;  moved <= 3;
+              sr(0) <= 3;  sc(0) <= 10;
+              sr(1) <= 3;  sc(1) <= 9;
+              sr(2) <= 3;  sc(2) <= 8;
+              ar <= rnd_r;  ac <= rnd_c;
+            end if;
           when others => null;
         end case;
       end if;
 
-      -- losowanie jablka na wolnym polu
-      if need_apple = '1' then
-        cr := to_integer(unsigned(lfsr(2 downto 0)));
-        cc := to_integer(unsigned(lfsr(7 downto 3)));
-        if cr < ROWS and cc < COLS then
-          if life(cr*COLS + cc) = 0 then
-            ar <= cr;  ac <= cc;  need_apple <= '0';
+      -- krok weza
+      if tick_cnt = PERIOD - 1 then
+        tick_cnt <= 0;
+        if state = S_GAME then
+          moved <= dir;
+          nr := sr(0);  nc := sc(0);
+          case dir is
+            when 0      => nr := nr - 1;
+            when 1      => nc := nc - 1;
+            when 2      => nr := nr + 1;
+            when others => nc := nc + 1;
+          end case;
+
+          hit := nr < 0 or nr >= ROWS or nc < 0 or nc >= COLS;   -- sciana
+          for i in 0 to MAXLEN-1 loop                              -- wlasne cialo
+            if i < len and sr(i) = nr and sc(i) = nc then hit := true; end if;
+          end loop;
+
+          if hit then
+            state <= S_OVER;
+          else
+            for i in MAXLEN-1 downto 1 loop          -- cialo idzie za glowa
+              sr(i) <= sr(i-1);  sc(i) <= sc(i-1);
+            end loop;
+            sr(0) <= nr;  sc(0) <= nc;               -- nowa glowa
+            if nr = ar and nc = ac then              -- jablko zjedzone
+              if len < MAXLEN then len <= len + 1; end if;
+              ar <= rnd_r;  ac <= rnd_c;
+            end if;
           end if;
         end if;
       end if;
-
-      case state is
-        when S_START | S_OVER =>
-          if state = S_OVER and tick = '1' and wait_cnt < OVER_WAIT then
-            wait_cnt <= wait_cnt + 1;
-          end if;
-          if newkey = '1' and is_go = '1' and (state = S_START or wait_cnt = OVER_WAIT) then
-            for i in 0 to ROWS*COLS-1 loop
-              life(i) <= (others => '0');
-            end loop;
-            life(3*COLS + 8)  <= to_unsigned(1, 8);
-            life(3*COLS + 9)  <= to_unsigned(2, 8);
-            life(3*COLS + 10) <= to_unsigned(3, 8);
-            len <= 3;  hr <= 3;  hc <= 10;
-            dir <= "11";  nxt <= "11";
-            score <= 0;
-            period <= PERIOD_START;
-            need_apple <= '1';
-            state <= S_GAME;
-          end if;
-
-        when S_GAME =>
-          if newkey = '1' and is_move = '1' and d /= (dir xor "10") then
-            nxt <= d;
-          end if;
-
-          if tick = '1' then
-            dir <= nxt;
-            case nxt is
-              when "00"   => nr := hr - 1;  nc := hc;
-              when "01"   => nr := hr;      nc := hc - 1;
-              when "10"   => nr := hr + 1;  nc := hc;
-              when others => nr := hr;      nc := hc + 1;
-            end case;
-
-            if nr < 0 or nr >= ROWS or nc < 0 or nc >= COLS then
-              state <= S_OVER;  wait_cnt <= 0;
-              if score > best then best <= score; end if;
-            else
-              idx := nr*COLS + nc;
-              eat := (need_apple = '0' and nr = ar and nc = ac);
-              if (not eat) and life(idx) > 1 then
-                state <= S_OVER;  wait_cnt <= 0;
-                if score > best then best <= score; end if;
-              else
-                if eat then
-                  len        <= len + 1;
-                  life(idx)  <= to_unsigned(len + 1, 8);
-                  score      <= score + 1;
-                  need_apple <= '1';
-                  if period > PERIOD_MIN then period <= period - PERIOD_STEP; end if;
-                else
-                  for i in 0 to ROWS*COLS-1 loop
-                    if life(i) > 0 then life(i) <= life(i) - 1; end if;
-                  end loop;
-                  life(idx) <= to_unsigned(len, 8);
-                end if;
-                hr <= nr;  hc <= nc;
-              end if;
-            end if;
-          end if;
-      end case;
     end if;
   end process;
 
-  -- co 10 ms: Goto00 i 167 znakow po kolei (bez ostatniego, zeby nie bylo scrolla)
+  ---------------- wyswietlanie: Goto00 i 167 znakow co 10 ms ----------------
   process (clk)
   begin
     if rising_edge(clk) then
@@ -222,38 +167,31 @@ begin
   ASCII_WE <= '1' when dstate = D_WRITE else '0';
   ASCII    <= ch;
 
-  -- jaki znak stoi na pozycji pos
-  process (pos, state, life, len, ar, ac, score, best)
-    variable r, c, i : integer;
+  -- jaki znak stoi na pozycji pos (przy kilku przypisaniach wygrywa ostatnie)
+  process (pos, state, len, sr, sc, ar, ac)
+    variable r, c : integer;
   begin
     r := pos / COLS;
     c := pos mod COLS;
     ch <= to_slv(32);
 
     if r = 0 then
-      if    c >= 6  and c <= 8  then ch <= digit(score, c - 6);
-      elsif c >= 17 and c <= 19 then ch <= digit(best, c - 17);
-      else  ch <= txt(T_HEAD, c);
-      end if;
+      if c >= 7 and c <= 9 then ch <= digit(len - 3, c - 7);
+      else ch <= txt(T_HEAD, c); end if;
 
     elsif r = 7 then
-      if state = S_OVER then ch <= txt(T_OVER, c); else ch <= txt(T_WALL, c); end if;
+      if    state = S_START then ch <= txt(T_START, c);
+      elsif state = S_OVER  then ch <= txt(T_OVER, c);
+      else                       ch <= txt(T_WALL, c); end if;
 
-    elsif state = S_START then
-      if    r = 2 then ch <= txt(T_START1, c);
-      elsif r = 3 then ch <= txt(T_START2, c);
-      elsif r = 4 then ch <= txt(T_START3, c);
-      end if;
-
-    else
-      i := (r - 1) * COLS + c;
-      if life(i) = len then
-        if state = S_OVER then ch <= to_slv(character'pos('X')); else ch <= to_slv(character'pos('O')); end if;
-      elsif life(i) /= 0 then
-        ch <= to_slv(character'pos('o'));
-      elsif r - 1 = ar and c = ac then
-        ch <= to_slv(character'pos('*'));
-      end if;
+    elsif state /= S_START then
+      if r - 1 = ar and c = ac then ch <= to_slv(character'pos('*')); end if;
+      for i in MAXLEN-1 downto 0 loop
+        if i < len and sr(i) = r - 1 and sc(i) = c then
+          if i = 0 then ch <= to_slv(character'pos('O'));
+          else          ch <= to_slv(character'pos('o')); end if;
+        end if;
+      end loop;
     end if;
   end process;
 
@@ -262,9 +200,9 @@ begin
     "01" when S_GAME,
     "10" when S_OVER;
 
-  score_o   <= std_logic_vector(to_unsigned(score, 8));
-  head_r_o  <= hr;
-  head_c_o  <= hc;
+  score_o   <= to_slv(len - 3);
+  head_r_o  <= sr(0);
+  head_c_o  <= sc(0);
   apple_r_o <= ar;
   apple_c_o <= ac;
 end RTL;
